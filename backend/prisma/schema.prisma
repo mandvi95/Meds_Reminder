@@ -25,6 +25,10 @@ model User {
   member_family_links FamilyMember[] @relation("MemberFamily")
   activity_logs       ActivityLog[]  @relation("UserLogs")
   family_activity_logs ActivityLog[] @relation("FamilyLogs")
+  pendant        PendantDevice?
+  pendant_events PendantEvent[]
+  pendant_vitals PendantVital[]
+  dose_events    DoseEvent[]
 }
 
 model Medicine {
@@ -83,4 +87,98 @@ model ActivityLog {
 
   user             User     @relation("UserLogs", fields: [user_id], references: [id], onDelete: Cascade)
   family_member    User?    @relation("FamilyLogs", fields: [family_member_id], references: [id], onDelete: Cascade)
+}
+
+// ─── Care pendant ───
+
+model PendantDevice {
+  id                  Int       @id @default(autoincrement())
+  user_id             Int       @unique // the wearer
+  token_hash          String    @unique // SHA-256 of the pendant key
+  last_seen_at        DateTime?
+  battery_percent     Int?
+  battery_volts       Float?
+  wifi_rssi           Int?
+  firmware            String?
+  imu_ok              Boolean?
+  pulse_ok            Boolean?
+  mic_ok              Boolean?
+  wake_ok             Boolean?
+  hr_low              Int       @default(45)
+  hr_high             Int       @default(130)
+  spo2_low            Int       @default(90)
+  fall_detect         Boolean   @default(true)
+  phone_delay_minutes Int       @default(15)
+  offline_alert       Boolean   @default(false)
+  offline_notified_at DateTime?
+  telegram_chat_ids   String?
+  created_at          DateTime  @default(now())
+
+  user     User             @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  commands PendantCommand[]
+}
+
+model PendantCommand {
+  id         Int       @id @default(autoincrement())
+  device_id  Int
+  type       String // locate | speak | check_pulse
+  text       String?
+  done_at    DateTime?
+  created_at DateTime  @default(now())
+
+  device PendantDevice @relation(fields: [device_id], references: [id], onDelete: Cascade)
+
+  @@index([device_id, done_at])
+}
+
+model PendantEvent {
+  id              Int       @id @default(autoincrement())
+  user_id         Int
+  device_id       Int // kept as a plain number so history survives unpairing
+  uid             String // chosen by the pendant, so retries are not duplicated
+  type            String
+  message         String?
+  bpm             Int?
+  spo2            Int?
+  notified        Int       @default(0)
+  occurred_at     DateTime
+  acknowledged_at DateTime?
+  acknowledged_by Int?
+  created_at      DateTime  @default(now())
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@unique([device_id, uid])
+  @@index([user_id, created_at])
+}
+
+model PendantVital {
+  id          Int      @id @default(autoincrement())
+  user_id     Int
+  device_id   Int
+  bpm         Int
+  spo2        Int?
+  measured_at DateTime
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([user_id, measured_at])
+}
+
+model DoseEvent {
+  id            Int       @id @default(autoincrement())
+  user_id       Int
+  reminder_id   Int // plain number so history survives deleting the reminder
+  medicine_name String
+  due_at        DateTime
+  status        String // taken | skipped | snoozed | missed
+  source        String // pendant | voice | phone | system
+  snooze_until  DateTime?
+  created_at    DateTime  @default(now())
+  updated_at    DateTime  @updatedAt
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@unique([reminder_id, due_at])
+  @@index([user_id, due_at])
 }
