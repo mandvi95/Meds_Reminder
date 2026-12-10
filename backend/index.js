@@ -7,6 +7,10 @@ const { PrismaClient } = require('@prisma/client');
 const twilio = require('twilio');
 const cron = require('node-cron');
 const moment = require('moment-timezone');
+const doses = require('./doses');
+const { registerPendant, pendantMaintenance } = require('./pendant');
+const { createNotifier } = require('./notify');
+const { createAi } = require('./ai');
 
 const prisma = new PrismaClient();
 const app = express();
@@ -103,23 +107,17 @@ async function createActivityLog({ ownerUserId, actorUserId, action, details }) 
   }
 }
 
-// Helper: Calculate next call time for a reminder
+// Helper: next scheduled time (IST) for a reminder, honouring its days of week
 function calculateNextCall(timeStr, daysOfWeekStr) {
-  // timeStr: "14:00"
-  // daysOfWeekStr: "1,2,3,4,5,6,7" (1=Mon, 7=Sun)
-  // We schedule it for the next occurrence of that time today or tomorrow in IST.
-  const timezone = 'Asia/Kolkata';
-  const now = moment().tz(timezone);
-  const [hour, minute] = timeStr.split(':').map(Number);
-  
-  let next = moment().tz(timezone).set({ hour, minute, second: 0, millisecond: 0 });
-  if (next.isBefore(now)) {
-    next.add(1, 'days');
-  }
-  
-  // Real implementation would check daysOfWeekStr, but we'll assume daily if they selected it.
-  return next.toDate();
+  return doses.nextOccurrence({ time: timeStr, days_of_week: daysOfWeekStr });
 }
+
+// ─── CARE PENDANT ───
+const notifier = createNotifier({ prisma, twilioClient, twilioPhone });
+registerPendant(app, {
+  express, prisma, authMiddleware, resolveTargetUserId, createActivityLog,
+  notifier, ai: createAi()
+});
 
 // ─── AUTHENTICATION ───
 
@@ -608,8 +606,8 @@ app.put('/api/reminders/:id', authMiddleware, async (req, res) => {
 
     const data = { ...req.body };
     delete data.owner_id;
-    if (data.time) {
-      data.next_call_at = calculateNextCall(data.time, data.days_of_week || existing.days_of_week);
+    if (data.time || data.days_of_week) {
+      data.next_call_at = calculateNextCall(data.time || existing.time, data.days_of_week || existing.days_of_week);
       data.call_status = "pending";
     }
     const reminder = await prisma.reminder.update({
@@ -770,53 +768,27 @@ app.post('/api/ivr/response', async (req, res) => {
   };
 
   try {
-    const reminder = await prisma.reminder.findUnique({ where: { id: parseInt(ReminderId) } });
+    const reminder = await prisma.reminder.findUnique({
+      where: { id: parseInt(ReminderId) },
+      include: { medicine: true }
+    });
     if (!reminder) throw new Error('Reminder not found');
+    const due = doses.lastOccurrence(reminder) || new Date();
+    const record = (status, snoozeMinutes) =>
+      doses.recordDose(prisma, { reminder, due, status, source: 'phone', snoozeMinutes });
 
     if (Digits === '1') {
-  await prisma.reminder.update({
-    where: { id: reminder.id },
-    data: {
-      call_status: 'taken',
-      next_call_at: calculateNextCall(reminder.time, reminder.days_of_week)
-    }
-  });
-
-  twiml.say(HINDI_VOICE, 'बहुत अच्छा। आपकी दवा ली हुई मार्क कर दी गई है। धन्यवाद।');
-
-} else if (Digits === '2') {
-  await prisma.reminder.update({
-    where: { id: reminder.id },
-    data: {
-      call_status: 'pending',
-      next_call_at: moment().add(5, 'minutes').toDate()
-    }
-  });
-
-  twiml.say(HINDI_VOICE, 'ठीक है। मैं आपको 5 मिनट बाद फिर याद दिलाऊंगी। धन्यवाद।');
-
-} else if (Digits === '3') {
-  await prisma.reminder.update({
-    where: { id: reminder.id },
-    data: {
-      call_status: 'pending',
-      next_call_at: moment().add(30, 'minutes').toDate()
-    }
-  });
-
-  twiml.say(HINDI_VOICE, 'ठीक है। मैं आपको 30 मिनट बाद फिर याद दिलाऊंगी। धन्यवाद।');
-
-} else if (Digits === '4') {
-  await prisma.reminder.update({
-    where: { id: reminder.id },
-    data: {
-      call_status: 'skipped',
-      next_call_at: calculateNextCall(reminder.time, reminder.days_of_week)
-    }
-  });
-
-  twiml.say(HINDI_VOICE, 'आज की खुराक छोड़ दी गई है। धन्यवाद।');
-
+      await record('taken');
+      twiml.say(HINDI_VOICE, 'बहुत अच्छा। आपकी दवा ली हुई मार्क कर दी गई है। धन्यवाद।');
+    } else if (Digits === '2') {
+      await record('snoozed', 5);
+      twiml.say(HINDI_VOICE, 'ठीक है। मैं आपको 5 मिनट बाद फिर याद दिलाऊंगी। धन्यवाद।');
+    } else if (Digits === '3') {
+      await record('snoozed', 30);
+      twiml.say(HINDI_VOICE, 'ठीक है। मैं आपको 30 मिनट बाद फिर याद दिलाऊंगी। धन्यवाद।');
+    } else if (Digits === '4') {
+      await record('skipped');
+      twiml.say(HINDI_VOICE, 'आज की खुराक छोड़ दी गई है। धन्यवाद।');
 } else {
   twiml.say(HINDI_VOICE, 'गलत विकल्प चुना गया है। कृपया फिर से कोशिश करें।');
   twiml.redirect(BASE_URL + '/api/ivr/voice?ReminderId=' + ReminderId);
@@ -836,56 +808,15 @@ cron.schedule('* * * * *', async () => {
   const nowIST = moment().tz('Asia/Kolkata').format('YYYY-MM-DD HH:mm:ss');
   console.log(`[CRON] Checking for pending reminders... ${nowIST} IST`);
   try {
-    const now = new Date();
-    // Find reminders where next_call_at is in the past, and status is still pending
-    const dueReminders = await prisma.reminder.findMany({
-      where: {
-        is_active: true,
-        call_status: 'pending',
-        next_call_at: {
-          lte: now
-        }
-      },
-      include: {
-        user: true
-      }
-    });
-
-    for (const reminder of dueReminders) {
-      if (!reminder.user.phone) continue;
-
-      console.log(`[CRON] Triggering Call for Reminder ID ${reminder.id} to ${reminder.user.phone}`);
-
-      if (twilioClient) {
-        try {
-          const call = await twilioClient.calls.create({
-            url: BASE_URL + '/api/ivr/voice?ReminderId=' + reminder.id,
-            to: reminder.user.phone,
-            from: twilioPhone
-          });
-          console.log(`[Twilio] Call initiated: ${call.sid}`);
-          
-          // Optionally update call_status to 'calling' to prevent duplicate immediate triggers
-          await prisma.reminder.update({
-             where: { id: reminder.id },
-             data: { next_call_at: moment().add(5, 'minutes').toDate() } // Auto-snooze if unanswered
-          });
-        } catch (callErr) {
-          console.error(`[Twilio Call Error] Reminder ${reminder.id}:`, callErr.message);
-        }
-      } else {
-        console.log(`[CRON Mock] Would call ${reminder.user.phone} for Reminder ID ${reminder.id}`);
-        // Auto snooze for local testing without twilio
-        await prisma.reminder.update({
-             where: { id: reminder.id },
-             data: { next_call_at: moment().add(5, 'minutes').toDate() } 
-          });
-      }
-    }
+    await doses.runCallScheduler({ prisma, twilioClient, twilioPhone, baseUrl: BASE_URL });
+    await pendantMaintenance({ prisma, notifier });
   } catch (err) {
     console.error('[CRON Error]', err);
   }
 });
+
+doses.repairStuckReminders(prisma)
+  .catch(err => console.error('[Startup repair]', err.message));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
