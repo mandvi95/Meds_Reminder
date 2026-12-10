@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Care Pendant – DoseMed</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/main.css">
+  <style>
+    .p-section { margin-bottom: 20px; }
+    .p-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .p-item { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 0; border-bottom: 1px solid var(--border); }
+    .p-item:last-child { border-bottom: 0; }
+    .p-item.urgent { background: #FEF2F2; border-radius: var(--radius-sm); padding: 12px; border: 1px solid #FECACA; margin-bottom: 8px; }
+    .p-title { font-weight: 700; }
+    .p-meta { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+    .p-key { font-family: ui-monospace, monospace; font-size: 13px; background: var(--primary-bg); padding: 12px; border-radius: var(--radius-sm); overflow-wrap: anywhere; margin: 10px 0; }
+    .p-chart { width: 100%; height: 90px; display: block; margin-top: 12px; }
+    .p-check { display: flex; gap: 8px; align-items: center; font-weight: 500; }
+    .p-check input { width: auto; }
+    select.p-account { width: auto; max-width: 220px; }
+  </style>
+</head>
+<body>
+  <div class="app-layout" id="app-layout"></div>
+
+  <script src="js/api.js"></script>
+  <script src="js/layout.js"></script>
+  <script>
+    buildLayout('pendant', 'Care Pendant', 'Live status, alerts and settings');
+
+    const body = document.getElementById('pageBody');
+    let ownerId = null;     // null = my own account
+    let data = null;
+    let newKey = '';
+    let settingsDirty = false;
+
+    // Everything shown on this page is escaped.
+    const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+    const when = v => v ? new Date(v).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : 'never';
+    const clock = v => new Date(v).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' });
+    const withOwner = path => ownerId ? `${path}?owner_id=${ownerId}` : path;
+    const payload = (extra = {}) => ownerId ? { ...extra, owner_id: ownerId } : extra;
+
+    async function act(request, success) {
+      const res = await request;
+      if (!res) return null;
+      if (!res.ok) { showToast(esc(res.data?.error || 'Request failed'), 'error'); return null; }
+      if (success) showToast(success, 'success');
+      return res.data;
+    }
+
+    async function load() {
+      let res;
+      try { res = await api.get(withOwner('/pendant')); }
+      catch { res = null; }
+      if (!res || !res.ok) {
+        if (!data) body.innerHTML = `<div class="card">Could not load the pendant. ${esc(res?.data?.error || 'The server may be starting up; try again in a minute.')}</div>`;
+        else showToast('Connection lost. Showing the last data received.', 'warning');
+        return;
+      }
+      data = res.data;
+      render();
+    }
+
+    function badge(ok, yes, no) {
+      if (ok === null || ok === undefined) return `<span class="badge badge-gray">${yes}: unknown</span>`;
+      return `<span class="badge ${ok ? 'badge-green' : 'badge-red'}">${ok ? yes + ' working' : no}</span>`;
+    }
+
+    function chart(vitals) {
+      if (vitals.length < 2) return '<div class="p-meta">A chart appears after a few readings.</div>';
+      const times = vitals.map(v => new Date(v.measured_at).getTime());
+      const t0 = times[0], span = Math.max(1, times[times.length - 1] - t0);
+      const values = vitals.map(v => v.bpm);
+      const lo = Math.min(...values) - 5, hi = Math.max(...values) + 5;
+      const points = vitals.map((v, i) => `${((times[i] - t0) / span * 600).toFixed(1)},${(85 - (v.bpm - lo) / (hi - lo) * 80).toFixed(1)}`).join(' ');
+      return `<svg class="p-chart" viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="Pulse over the last 24 hours">
+        <polyline points="${points}" fill="none" stroke="#2E9BD4" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+        <div class="p-meta">Pulse, ${when(vitals[0].measured_at)} to ${when(vitals[vitals.length - 1].measured_at)} (range ${Math.min(...values)}–${Math.max(...values)} bpm)</div>`;
+    }
+
+    function warnings() {
+      const list = [];
+      if (!data.contacts.length) list.push('No family member is added, so alerts have nobody to go to. Add one on the Family page.');
+      else if (!data.contacts.some(c => c.has_phone)) list.push('No family member has a valid phone number.');
+      if (!data.services.twilio) list.push('Twilio is not configured on the server, so SMS and calls cannot be sent.');
+      if (!data.services.ai) list.push('GEMINI_API_KEY is not set on the server, so voice replies and spoken reminders are off.');
+      return list.length ? `<div class="card p-section" style="border-color:var(--warning);background:#FFFBEB;">${list.map(w => `<div>⚠️ ${esc(w)}</div>`).join('')}</div>` : '';
+    }
+
+    function pairingCard() {
+      const key = newKey ? `
+        <p><strong>Copy this pendant key now.</strong> It is shown only once. Paste it into <code>config.h</code> as <code>DEVICE_TOKEN</code>.</p>
+        <div class="p-key" id="keyBox">${esc(newKey)}</div>
+        <button class="btn btn-outline btn-sm" data-act="copy">Copy key</button>` : '';
+      if (data.device) return key ? `<div class="card p-section">${key}</div>` : '';
+      return `<div class="card p-section">
+        <div class="card-title">Pair a pendant</div>
+        <p class="p-meta" style="margin:8px 0 14px;">Creates a secret key that lets one pendant send data to this account.</p>
+        <button class="btn btn-primary" data-act="pair">Create pendant key</button></div>`;
+    }
+
+    function render() {
+      const d = data.device;
+      const vitals = data.vitals;
+      const last = vitals[vitals.length - 1];
+      const open = data.events.filter(e => e.critical && !e.acknowledged_at);
+
+      const alerts = open.length ? `<div class="card p-section"><div class="card-title">Needs attention</div>
+        ${open.map(e => `<div class="p-item urgent"><div><div class="p-title">${esc(e.label)}</div>
+          <div class="p-meta">${when(e.occurred_at)} · ${e.notified ? `reached ${e.notified} contact(s)` : 'family not reached yet'}${e.bpm ? ` · pulse ${e.bpm}` : ''}</div></div>
+          <button class="btn btn-danger btn-sm" data-act="ack" data-id="${e.id}">I have seen this</button></div>`).join('')}</div>` : '';
+
+      const status = !d ? '' : `
+        <div class="stats-grid p-section">
+          <div class="card"><div class="stat-value">${d.online ? 'Online' : 'Offline'}</div><div class="stat-label">Last seen ${when(d.last_seen_at)}</div></div>
+          <div class="card"><div class="stat-value">${d.battery_percent ?? '—'}${d.battery_percent != null ? '%' : ''}</div><div class="stat-label">Battery${d.battery_volts ? ` · ${d.battery_volts.toFixed(2)} V` : ''}</div></div>
+          <div class="card"><div class="stat-value">${last ? last.bpm : '—'}</div><div class="stat-label">Pulse (bpm)${last ? ' · ' + when(last.measured_at) : ''}</div></div>
+          <div class="card"><div class="stat-value">${last?.spo2 ? last.spo2 + '%' : '—'}</div><div class="stat-label">Oxygen estimate (not medical)</div></div>
+        </div>
+        <div class="card p-section"><div class="card-title">Sensors</div>
+          <div class="p-row" style="margin-top:10px;">
+            ${badge(d.imu_ok, 'Motion sensor', 'Motion sensor fault')}
+            ${badge(d.pulse_ok, 'Pulse sensor', 'Pulse sensor fault')}
+            ${badge(d.mic_ok, 'Microphone', 'Microphone fault')}
+            ${badge(d.wake_ok, 'Wake word', 'Wake word off')}
+            ${d.wifi_rssi ? `<span class="badge badge-blue">Wi-Fi ${d.wifi_rssi} dBm</span>` : ''}
+          </div>${chart(vitals)}</div>`;
+
+      const doseBadge = { taken: 'badge-green', skipped: 'badge-yellow', missed: 'badge-red', unconfirmed: 'badge-yellow', snoozed: 'badge-blue', upcoming: 'badge-gray' };
+      const dosesCard = `<div class="card p-section"><div class="card-title">Today's medicines</div>
+        ${data.doses_today.length ? data.doses_today.map(x => `<div class="p-item">
+          <div><div class="p-title">${esc(x.medicine_name)} ${esc(x.dosage)}</div><div class="p-meta">${clock(x.due_at)}${x.source ? ' · via ' + esc(x.source) : ''}</div></div>
+          <span class="badge ${doseBadge[x.status] || 'badge-gray'}">${esc(x.status)}</span></div>`).join('') : '<div class="p-meta" style="margin-top:8px;">Nothing scheduled today.</div>'}</div>`;
+
+      const history = `<div class="card p-section"><div class="card-title">Recent pendant activity</div>
+        ${data.events.length ? data.events.map(e => `<div class="p-item"><div><div class="p-title">${esc(e.label)}</div>
+          <div class="p-meta">${when(e.occurred_at)}${e.message ? ' · ' + esc(e.message) : ''}${e.bpm ? ' · pulse ' + e.bpm : ''}${e.spo2 ? ' · oxygen ' + e.spo2 + '%' : ''}</div></div>
+          ${e.acknowledged_at ? '<span class="badge badge-green">seen</span>' : ''}</div>`).join('') : '<div class="p-meta" style="margin-top:8px;">No activity yet.</div>'}</div>`;
+
+      const controls = !d ? '' : `
+        <div class="card p-section"><div class="card-title">Remote actions</div>
+          <div class="p-row" style="margin:12px 0;">
+            <button class="btn btn-outline" data-act="command" data-type="locate">Make pendant beep</button>
+            <button class="btn btn-outline" data-act="command" data-type="check_pulse">Ask for a pulse check</button>
+            <button class="btn btn-outline" data-act="test">Send test message to family</button>
+          </div>
+          <label for="speakText">Speak a message on the pendant (Hindi or English)</label>
+          <div class="p-row"><input id="speakText" maxlength="200" placeholder="खाना खा लिया?" style="flex:1;min-width:200px;">
+          <button class="btn btn-primary" data-act="speak">Send</button></div>
+        </div>
+        <form class="card p-section" id="settings"><div class="card-title" style="margin-bottom:14px;">Settings</div>
+          <div class="form-row-3">
+            <div class="form-group"><label for="hr_low">Low pulse alert (bpm)</label><input type="number" id="hr_low" min="30" max="80" value="${d.hr_low}"></div>
+            <div class="form-group"><label for="hr_high">High pulse alert (bpm)</label><input type="number" id="hr_high" min="90" max="200" value="${d.hr_high}"></div>
+            <div class="form-group"><label for="spo2_low">Low oxygen alert (%)</label><input type="number" id="spo2_low" min="80" max="95" value="${d.spo2_low}"></div>
+          </div>
+          <div class="form-group"><label for="phone_delay_minutes">Phone call if the pendant reminder is not confirmed after (minutes)</label>
+            <input type="number" id="phone_delay_minutes" min="0" max="45" value="${d.phone_delay_minutes}"></div>
+          <div class="form-group"><label for="telegram_chat_ids">Telegram chat IDs (optional)</label>
+            <input id="telegram_chat_ids" value="${esc(d.telegram_chat_ids)}" placeholder="123456789, 987654321">
+            <div class="form-hint">${data.services.telegram ? 'Telegram is configured on the server.' : 'Needs TELEGRAM_BOT_TOKEN on the server.'}</div></div>
+          <div class="form-group"><label class="p-check"><input type="checkbox" id="fall_detect" ${d.fall_detect ? 'checked' : ''}> Fall detection</label>
+            <label class="p-check"><input type="checkbox" id="offline_alert" ${d.offline_alert ? 'checked' : ''}> Tell family if the pendant is offline for 30 minutes</label></div>
+          <div class="p-row"><button class="btn btn-primary" type="submit">Save settings</button></div>
+        </form>
+        <div class="card p-section"><div class="card-title">Pendant key</div>
+          <div class="p-row" style="margin-top:10px;">
+            <button class="btn btn-outline" data-act="pair">Create a new key</button>
+            <button class="btn btn-danger" data-act="unpair">Remove pendant</button>
+          </div></div>`;
+
+      body.innerHTML = warnings() + alerts + pairingCard() + status + dosesCard + controls + history;
+      const form = document.getElementById('settings');
+      if (form) {
+        form.addEventListener('input', () => { settingsDirty = true; });
+        form.addEventListener('submit', saveSettings);
+      }
+    }
+
+    async function saveSettings(event) {
+      event.preventDefault();
+      const value = id => document.getElementById(id);
+      const changes = {
+        telegram_chat_ids: value('telegram_chat_ids').value,
+        fall_detect: value('fall_detect').checked,
+        offline_alert: value('offline_alert').checked
+      };
+      for (const id of ['hr_low', 'hr_high', 'spo2_low', 'phone_delay_minutes']) changes[id] = Number(value(id).value);
+      if (await act(api.put('/pendant/settings', payload(changes)), 'Settings saved')) {
+        settingsDirty = false;
+        load();
+      }
+    }
+
+    body.addEventListener('click', async event => {
+      const button = event.target.closest('[data-act]');
+      if (!button) return;
+      const kind = button.dataset.act;
+      button.disabled = true;
+      if (kind === 'pair') {
+        if (!data.device || confirm('The current pendant stops working until you put the new key in it. Continue?')) {
+          const out = await act(api.post('/pendant/pair', payload()), 'Key created');
+          if (out) newKey = out.token;
+        }
+      } else if (kind === 'unpair') {
+        if (confirm('Remove this pendant? It will stop sending alerts.')) {
+          if (await act(api.delete(withOwner('/pendant')), 'Pendant removed')) newKey = '';
+        }
+      } else if (kind === 'copy') {
+        try { await navigator.clipboard.writeText(newKey); showToast('Copied', 'success'); }
+        catch { showToast('Select the key and copy it by hand', 'warning'); }
+      } else if (kind === 'ack') {
+        await act(api.post(`/pendant/events/${button.dataset.id}/ack`, payload()), 'Marked as seen');
+      } else if (kind === 'command') {
+        await act(api.post('/pendant/command', payload({ type: button.dataset.type })), 'Sent to pendant');
+      } else if (kind === 'speak') {
+        const input = document.getElementById('speakText');
+        if (input.value.trim() && await act(api.post('/pendant/command', payload({ type: 'speak', text: input.value.trim() })), 'Message sent')) input.value = '';
+      } else if (kind === 'test') {
+        const out = await act(api.post('/pendant/notify-test', payload()));
+        if (out) showToast(`Test reached ${out.reached} of ${out.recipients} contact(s)`, out.reached ? 'success' : 'error');
+      }
+      button.disabled = false;
+      if (['pair', 'unpair', 'ack'].includes(kind)) load();
+    });
+
+    async function setupAccounts() {
+      const res = await api.get('/family/my-families');
+      const supported = (res?.data?.families || []).filter(f => f.role === 'support');
+      if (!supported.length) return;
+      const select = document.createElement('select');
+      select.className = 'p-account';
+      select.setAttribute('aria-label', 'Account');
+      select.innerHTML = '<option value="">My account</option>' +
+        supported.map(f => `<option value="${Number(f.owner_id)}">${esc(f.owner_name)}</option>`).join('');
+      select.addEventListener('change', () => {
+        ownerId = Number(select.value) || null;
+        data = null; newKey = ''; settingsDirty = false;
+        body.innerHTML = '<div class="card">Loading…</div>';
+        load();
+      });
+      document.getElementById('topbarActions').appendChild(select);
+    }
+
+    body.innerHTML = '<div class="card">Loading… (the server can take a minute to wake up)</div>';
+    setupAccounts().catch(() => {});
+    load();
+    // Refresh every 15 seconds, but never while someone is typing.
+    setInterval(() => {
+      const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+      if (!document.hidden && !typing && !settingsDirty && !document.getElementById('speakText')?.value) load();
+    }, 15000);
+  </script>
+</body>
+</html>
