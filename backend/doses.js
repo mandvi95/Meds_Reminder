@@ -221,16 +221,30 @@ async function runCallScheduler({ prisma, twilioClient, twilioPhone, baseUrl, no
 
   for (const reminder of reminders) {
     try {
-      const events = await prisma.doseEvent.findMany({
-        where: { reminder_id: reminder.id, due_at: { gte: new Date(now.getTime() - 8 * DAY) } }
-      });
-      const device = await prisma.pendantDevice.findUnique({ where: { user_id: reminder.user_id } });
+      // The pendant tables are optional: if they are missing (database not updated yet) or fail,
+      // the phone call must still go out, so fall back to "no history, no pendant".
+      let events = [];
+      let device = null;
+      try {
+        events = await prisma.doseEvent.findMany({
+          where: { reminder_id: reminder.id, due_at: { gte: new Date(now.getTime() - 8 * DAY) } }
+        });
+        device = await prisma.pendantDevice.findUnique({ where: { user_id: reminder.user_id } });
+      } catch (err) {
+        log.error(`[Scheduler] Pendant tables unavailable, calling anyway (run "npm run build" / prisma db push): ${err.message}`);
+        events = [];
+        device = null;
+      }
       const plan = planCall({ reminder, events, device, now });
 
       if (plan.action === 'wait') continue;
       if (plan.action === 'missed' || plan.action === 'roll') {
         if (plan.action === 'missed') {
-          await recordDose(prisma, { reminder, due: plan.due, status: 'missed', source: 'system', now });
+          try {
+            await recordDose(prisma, { reminder, due: plan.due, status: 'missed', source: 'system', now });
+          } catch (err) {
+            log.error(`[Scheduler] Could not record missed dose: ${err.message}`);
+          }
         }
         await prisma.reminder.updateMany({
           where: { id: reminder.id },
